@@ -15,7 +15,7 @@ sensitive-looking and never present it as real.
 | 2 | Synthetic data generation | Done |
 | 3 | Text preprocessing and annotation (BIO) | Done |
 | 4 | Rule-based baseline | Done (test micro F1 0.951, macro 0.912) |
-| 5 | Classical ML baseline (CRF) | |
+| 5 | Classical ML baseline (CRF) | Done (CRF test micro F1 0.905, macro 0.835) |
 | 6 | Neural NER (BiLSTM-CRF / spaCy) | |
 | 7 | Transformer fine-tuning | |
 | 8 | Evaluation and benchmarking | |
@@ -34,21 +34,28 @@ au-pii-detector/
 │   ├── tokenizer.py     # L3: regex tokeniser with character offsets
 │   ├── bio.py           # L3: spans <-> BIO, validation/repair, BIOES, windows
 │   ├── evaluate.py      # L4: entity-level P/R/F1 (strict + relaxed), used by every model
-│   └── rules.py         # L4: rule recognisers, cue scoring, RuleDetector
+│   ├── rules.py         # L4: rule recognisers, cue scoring, RuleDetector
+│   ├── features.py      # L5: token features (shape, context, cues, checksum runs, gazetteer)
+│   ├── crf.py           # L5: linear-chain CRF from scratch (NumPy, scaled forward-backward)
+│   └── ml.py            # L5: logistic regression tagger, data prep, detect() wrapper
 ├── tests/
 │   ├── test_validators.py    # L1: hand-checked known examples
 │   ├── test_generators.py    # L1: property tests
 │   ├── test_dataset.py       # L2: spans, leakage, coverage, unlabelled IDs
 │   ├── test_preprocessing.py # L3: offsets, round trips, edge cases, windows
 │   ├── test_evaluate.py      # L4: metrics vs hand-worked examples
-│   └── test_rules.py         # L4: each recogniser on tricky strings
+│   ├── test_rules.py         # L4: each recogniser on tricky strings
+│   ├── test_crf.py           # L5: CRF vs brute force, gradient check, constraints
+│   └── test_features.py      # L5: features and the ML glue
 ├── data/                # L2 output: train/val/test.jsonl + manifest.json
 │   └── processed/       # L3 output: tokenised JSONL, CoNLL, labels.json
 ├── results/             # L4+: thresholds and scores per model and split
+├── models/              # L5+: trained model weights (crf.npz + crf.json)
 ├── build_dataset.py     # L2: builds the dataset
 ├── dataset_stats.py     # L2: stats + sanity checks
 ├── prepare_data.py      # L3: tokenise + BIO-tag, checks, OOV report
 ├── run_rules.py         # L4: tune on val, score on test, error analysis
+├── run_ml.py            # L5: train logreg + CRF, tune on val, score test
 ├── level1_demo.py
 ├── DATASET_CARD.md
 └── pyproject.toml
@@ -57,14 +64,55 @@ au-pii-detector/
 Run it (Python 3.10+, needs `pytest` and `pandas`):
 
 ```bash
-python -m pytest -q                 # 188 tests
+python -m pytest -q                 # 206 tests
 python level1_demo.py               # Level 1 samples and hard negatives
 python build_dataset.py             # Level 2: writes data/
 python dataset_stats.py --show 3    # counts, checks, 3 example documents
 python prepare_data.py              # Level 3: writes data/processed/
 python run_rules.py                 # Level 4: tune on val, report test
 python run_rules.py --explain val-000123   # why each candidate was kept/dropped
+python run_ml.py                    # Level 5: logreg + CRF (~4 min, needs scikit-learn, scipy)
 ```
+
+## Level 5 results (test set, strict entity-level)
+
+| Model | micro F1 | macro F1 | invalid BIO docs |
+|---|---|---|---|
+| Rules (L4) | **0.951** | **0.912** | n/a |
+| Logistic regression | 0.748 | 0.807 | 51% |
+| CRF (ours, NumPy) | 0.905 | 0.835 | 0% |
+
+Per label, the CRF **beats the rules on PERSON (0.92 vs 0.87) and ACN without a
+cue (0.35 vs 0.00)**, but scores 0.00 on driver licences, which the rules get
+right.
+
+What we learned:
+
+- **ML only learns what the training data shows.** The only training template
+  with a driver licence (`rental_03`) never uses the word "licence", so the
+  CRF can't learn that cue. The rules know it because a human wrote it in.
+  With 37 templates, some labels get one narrow training context. More
+  templates per label (Level 2) is the real fix, before Level 6.
+- **Gazetteer leakage.** Built from all training names, `gaz` predicted PERSON
+  perfectly on train, so the CRF leaned on it (weight +4.35) and PERSON val F1
+  fell to 0.28. Listing only half the train names fixed it (CRF test F1
+  0.808 -> 0.905, PERSON 0.40 -> 0.92).
+- **Transitions matter.** Logistic regression decides each token alone and
+  produces an invalid BIO sequence in half of the documents; the CRF's
+  learned transitions and BIO constraints make that impossible.
+
+## Level 5 key ideas
+
+- **Features, not rules**: identity, shape, affixes, ±2 context, line breaks,
+  cue words and Level 1 checksums as *inputs*; the model learns the weights.
+- **Linear-chain CRF**: emission + transition scores; forward-backward for
+  log Z and expected counts; Viterbi for decoding; L-BFGS for training.
+- **Scaled forward-backward** (Rabiner): probabilities renormalised each step
+  turn the inner loop into matrix products, 10x faster than log-space.
+- **Proven correct**: log Z and Viterbi checked against brute force over every
+  tag sequence; gradient checked against finite differences.
+- **Tune on val only**: C for logistic regression, L2 for the CRF
+  (warm-started from the previous, more regularised solution).
 
 ## Level 4 results (rule baseline, test set, strict)
 

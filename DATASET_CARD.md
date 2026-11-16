@@ -78,5 +78,12 @@ Rebuild with `python build_dataset.py` (seed 13 by default).
 - Some names double as ordinary words or street names (Grace, Joy,
   Charlotte Street). That ambiguity is realistic, but it means a small
   share of test name words were seen in training in another role.
+- **Narrow training contexts for some labels** (found in Level 5). The
+  template split guarantees every label appears in every split, but not in
+  varied contexts. With seed 13, the only training template containing a
+  driver licence (`rental_03`) has no "licence" cue, and val's only Medicare
+  and DOB template (`list_01`) is a bare list with no cues. Learned models
+  can't pick up cues they never see, so add more templates per label before
+  relying on per-label scores.
 - Driver licence and passport formats are approximate.
 - English only. No OCR-style noise on identifiers yet.
