@@ -16,7 +16,7 @@ sensitive-looking and never present it as real.
 | 3 | Text preprocessing and annotation (BIO) | Done |
 | 4 | Rule-based baseline | Done (test micro F1 0.951, macro 0.912) |
 | 5 | Classical ML baseline (CRF) | Done (CRF test micro F1 0.905, macro 0.835) |
-| 6 | Neural NER (BiLSTM-CRF / spaCy) | |
+| 6 | Neural NER (BiLSTM-CRF / spaCy) | Code done; results after first run |
 | 7 | Transformer fine-tuning | |
 | 8 | Evaluation and benchmarking | |
 | 9 | Hybrid pipeline, demo and write-up | |
@@ -37,7 +37,9 @@ au-pii-detector/
 │   ├── rules.py         # L4: rule recognisers, cue scoring, RuleDetector
 │   ├── features.py      # L5: token features (shape, context, cues, checksum runs, gazetteer)
 │   ├── crf.py           # L5: linear-chain CRF from scratch (NumPy, scaled forward-backward)
-│   └── ml.py            # L5: logistic regression tagger, data prep, detect() wrapper
+│   ├── ml.py            # L5: logistic regression tagger, data prep, detect() wrapper
+│   ├── neural_data.py   # L6: vocabularies, encoding, padding (no PyTorch needed)
+│   └── neural.py        # L6: char-CNN + BiLSTM + CRF in PyTorch, NeuralDetector
 ├── tests/
 │   ├── test_validators.py    # L1: hand-checked known examples
 │   ├── test_generators.py    # L1: property tests
@@ -46,7 +48,9 @@ au-pii-detector/
 │   ├── test_evaluate.py      # L4: metrics vs hand-worked examples
 │   ├── test_rules.py         # L4: each recogniser on tricky strings
 │   ├── test_crf.py           # L5: CRF vs brute force, gradient check, constraints
-│   └── test_features.py      # L5: features and the ML glue
+│   ├── test_features.py      # L5: features and the ML glue
+│   ├── test_neural_data.py   # L6: encoding and padding
+│   └── test_neural.py        # L6: PyTorch CRF vs brute force, model checks (needs torch)
 ├── data/                # L2 output: train/val/test.jsonl + manifest.json
 │   └── processed/       # L3 output: tokenised JSONL, CoNLL, labels.json
 ├── results/             # L4+: thresholds and scores per model and split
@@ -56,6 +60,8 @@ au-pii-detector/
 ├── prepare_data.py      # L3: tokenise + BIO-tag, checks, OOV report
 ├── run_rules.py         # L4: tune on val, score on test, error analysis
 ├── run_ml.py            # L5: train logreg + CRF, tune on val, score test
+├── run_neural.py        # L6: train BiLSTM-CRF (pure + hybrid), early-stop on val
+├── requirements.txt
 ├── level1_demo.py
 ├── DATASET_CARD.md
 └── pyproject.toml
@@ -64,7 +70,8 @@ au-pii-detector/
 Run it (Python 3.10+, needs `pytest` and `pandas`):
 
 ```bash
-python -m pytest -q                 # 206 tests
+pip install -r requirements.txt
+python -m pytest -q                 # 222 tests (7 need torch)
 python level1_demo.py               # Level 1 samples and hard negatives
 python build_dataset.py             # Level 2: writes data/
 python dataset_stats.py --show 3    # counts, checks, 3 example documents
@@ -72,6 +79,8 @@ python prepare_data.py              # Level 3: writes data/processed/
 python run_rules.py                 # Level 4: tune on val, report test
 python run_rules.py --explain val-000123   # why each candidate was kept/dropped
 python run_ml.py                    # Level 5: logreg + CRF (~4 min, needs scikit-learn, scipy)
+python run_neural.py                # Level 6: BiLSTM-CRF, pure + hybrid (~15-30 min on CPU)
+python run_neural.py --epochs 2 --variants pure   # quick smoke test first
 ```
 
 ## Level 5 results (test set, strict entity-level)
@@ -113,6 +122,22 @@ What we learned:
   tag sequence; gradient checked against finite differences.
 - **Tune on val only**: C for logistic regression, L2 for the CRF
   (warm-started from the previous, more regularised solution).
+
+## Level 6 key ideas
+
+- **Learned features**: a character CNN learns what names, numbers and emails
+  look like; a BiLSTM reads context in both directions; a CRF layer on top
+  adds transitions and BIO constraints (the Level 5 maths, now with autograd).
+- **Two variants**: `pure` (everything learned) vs `hybrid` (plus 59 Level 5
+  domain features such as checksum validity and cue words). The comparison
+  shows how much hand-made domain knowledge is still worth.
+- **Handling unseen words**: digits become `0` in the word vocabulary, the
+  char-CNN sees real characters, and *word dropout* hides 10% of known words
+  in training so the model learns to cope with `<unk>`.
+- **Early stopping on val entity F1** (not val loss); the best epoch's weights
+  are restored before the single test evaluation.
+- **Testable without PyTorch**: data preparation lives in `neural_data.py`; the
+  PyTorch CRF is checked against brute force in `tests/test_neural.py`.
 
 ## Level 4 results (rule baseline, test set, strict)
 
