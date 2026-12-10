@@ -20,7 +20,10 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
+from collections import Counter
 from pathlib import Path
+from typing import Optional
 
 from aupii.generators import FIRST_NAMES, LAST_NAMES, STREET_NAMES, SUBURBS
 from aupii.labels import LABELS
@@ -30,28 +33,57 @@ from aupii.templates import NEGATIVE_TEMPLATES, PII_TEMPLATES, Template
 SPLITS = ("train", "val", "test")
 
 
+# Each label must appear in at least this many TEMPLATES of each split.
+# One template per label (the old guarantee) let a whole label's training
+# signal come from a single sentence shape, which is what broke driver
+# licences and emails in Levels 5-6.
+MIN_TEMPLATES_PER_LABEL = {"train": 6, "val": 3, "test": 3}
+
+
 def split_templates(templates: tuple[Template, ...], fractions: tuple[float, float, float],
-                    rng: random.Random, require_labels: bool,
-                    max_tries: int = 5000) -> dict[str, list[Template]]:
-    """Shuffle templates into splits. If require_labels, retry until every
-    split can produce every label (otherwise val/test might never contain,
-    say, a passport number and we couldn't measure it)."""
+                    rng: random.Random,
+                    min_per_label: Optional[dict[str, int]] = None,
+                    max_tries: int = 200) -> dict[str, list[Template]]:
+    """Assign templates to train/val/test.
+
+    Without min_per_label: a plain seeded shuffle, cut by fractions.
+
+    With min_per_label: a STRATIFIED split. Templates are shuffled, then
+    handled rarest-label first; each goes to the split that still needs
+    the most of its labels (ties: the split with the most free room, then
+    at random). Every label ends up in at least min_per_label[split]
+    templates of each split. A few shuffles are tried if one doesn't work.
+    """
     n = len(templates)
-    n_val = max(1, round(n * fractions[1]))
-    n_test = max(1, round(n * fractions[2]))
-    for _ in range(max_tries):
+    size = {"val": max(1, round(n * fractions[1])), "test": max(1, round(n * fractions[2]))}
+    size["train"] = n - size["val"] - size["test"]
+
+    if not min_per_label:
         shuffled = list(templates)
         rng.shuffle(shuffled)
-        out = {"val": shuffled[:n_val],
-               "test": shuffled[n_val:n_val + n_test],
-               "train": shuffled[n_val + n_test:]}
-        if not require_labels:
+        return {"val": shuffled[:size["val"]],
+                "test": shuffled[size["val"]:size["val"] + size["test"]],
+                "train": shuffled[size["val"] + size["test"]:]}
+
+    freq = Counter(lab for t in templates for lab in template_labels(t))
+    for _ in range(max_tries):
+        order = list(templates)
+        rng.shuffle(order)
+        order.sort(key=lambda t: min((freq[lab] for lab in template_labels(t)), default=n))
+        need = {s: {lab: min_per_label[s] for lab in LABELS} for s in SPLITS}
+        out: dict[str, list[Template]] = {s: [] for s in SPLITS}
+        for t in order:
+            labs = template_labels(t)
+            room = [s for s in SPLITS if len(out[s]) < size[s]]
+            best = max(room, key=lambda s: (sum(need[s][lab] > 0 for lab in labs),
+                                            (size[s] - len(out[s])) / size[s],
+                                            rng.random()))
+            out[best].append(t)
+            for lab in labs:
+                need[best][lab] -= 1
+        if all(v <= 0 for s in SPLITS for v in need[s].values()):
             return out
-        covered = all(set(LABELS) <= set().union(*(template_labels(t) for t in out[s]))
-                      for s in SPLITS)
-        if covered:
-            return out
-    raise RuntimeError("could not find a split covering every label - add more templates")
+    raise RuntimeError("could not meet the per-label template minimums - add more templates")
 
 
 def partition(items, fractions: tuple[float, float, float], rng: random.Random,
@@ -76,23 +108,54 @@ def partition(items, fractions: tuple[float, float, float], rng: random.Random,
     return out
 
 
+def name_word_groups(names) -> list[tuple[str, ...]]:
+    """Group names that share any word (split on spaces and hyphens).
+
+    Union-find: each name starts in its own group; two names that share a
+    word ("Luca" and "De Luca") are merged. Returns sorted tuples, so the
+    result is the same on every run.
+    """
+    parent = {n: n for n in names}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    owner: dict[str, str] = {}
+    for name in sorted(names):
+        for word in re.split(r"[ \-]", name.lower()):
+            if word in owner:
+                parent[find(name)] = find(owner[word])
+            else:
+                owner[word] = name
+    groups: dict[str, list[str]] = {}
+    for name in sorted(names):
+        groups.setdefault(find(name), []).append(name)
+    return sorted(tuple(g) for g in groups.values())
+
+
 def build(n_docs: dict[str, int], seed: int, negative_ratio: float,
           fractions: tuple[float, float, float]) -> tuple[dict[str, list[dict]], dict]:
     rng = random.Random(seed)
-    pii_split = split_templates(PII_TEMPLATES, fractions, rng, require_labels=True)
-    neg_split = split_templates(NEGATIVE_TEMPLATES, fractions, rng, require_labels=False)
+    pii_split = split_templates(PII_TEMPLATES, fractions, rng, MIN_TEMPLATES_PER_LABEL)
+    neg_split = split_templates(NEGATIVE_TEMPLATES, fractions, rng)
 
     # Held-out name and address vocabulary: same idea as the template split.
     # Without it, every test name and suburb also appears in training and the
     # model can memorise them. Street types (Street, Rd...) are a small closed
     # set and are shared on purpose.
     vocab_fracs = (0.7, 0.15, 0.15)
-    # Split the UNION of first and last names: some names are both
-    # (Thomas, Mitchell, Cooper). Splitting each list separately could put
-    # "Mitchell" in train as a first name and in test as a surname.
-    name_split = partition(sorted(set(FIRST_NAMES) | set(LAST_NAMES)), vocab_fracs, rng)
-    first_names = {s: [n for n in name_split[s] if n in FIRST_NAMES] for s in SPLITS}
-    last_names = {s: [n for n in name_split[s] if n in LAST_NAMES] for s in SPLITS}
+    # Split GROUPS of names that share a word: some names are both first and
+    # last names (Thomas, Mitchell), and some surnames contain another name
+    # (Luca / De Luca, Cruz / Dela Cruz, Smith / Smith-Jones). Splitting
+    # name strings one by one could put the word "Luca" in train and in test.
+    name_groups = name_word_groups(set(FIRST_NAMES) | set(LAST_NAMES))
+    group_split = partition(name_groups, vocab_fracs, rng)
+    name_split = {s: {n for g in group_split[s] for n in g} for s in SPLITS}
+    first_names = {s: [n for n in FIRST_NAMES if n in name_split[s]] for s in SPLITS}
+    last_names = {s: [n for n in LAST_NAMES if n in name_split[s]] for s in SPLITS}
     suburbs = partition(list(SUBURBS), vocab_fracs, rng, group=lambda s: s[1])
     streets = partition(list(STREET_NAMES), vocab_fracs, rng)
 

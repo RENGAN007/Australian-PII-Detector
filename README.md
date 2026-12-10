@@ -12,11 +12,11 @@ sensitive-looking and never present it as real.
 | Level | Milestone | Status |
 |---|---|---|
 | 1 | Domain knowledge and identifier rules | Done |
-| 2 | Synthetic data generation | Done |
+| 2 | Synthetic data generation | Done (v2: 120 PII + 18 negative templates) |
 | 3 | Text preprocessing and annotation (BIO) | Done |
-| 4 | Rule-based baseline | Done (test micro F1 0.951, macro 0.912) |
-| 5 | Classical ML baseline (CRF) | Done (CRF test micro F1 0.905, macro 0.835) |
-| 6 | Neural NER (BiLSTM-CRF / spaCy) | Code done; results after first run |
+| 4 | Rule-based baseline | Done (v2 test micro F1 0.906, macro 0.943) |
+| 5 | Classical ML baseline (CRF) | Done (v2 CRF test micro F1 0.945, macro 0.962) |
+| 6 | Neural NER (BiLSTM-CRF / spaCy) | Done on v1; re-run on v2 pending |
 | 7 | Transformer fine-tuning | |
 | 8 | Evaluation and benchmarking | |
 | 9 | Hybrid pipeline, demo and write-up | |
@@ -29,7 +29,7 @@ au-pii-detector/
 │   ├── labels.py        # L1: entity label scheme (13 labels)
 │   ├── validators.py    # L1: format + checksum validators
 │   ├── generators.py    # L1: seeded generators, surface styles, hard negatives
-│   ├── templates.py     # L2: 37 PII + 10 negative document templates
+│   ├── templates.py     # L2: 120 PII + 18 negative document templates
 │   ├── synth.py         # L2: renderer (records spans), distractors, noise
 │   ├── tokenizer.py     # L3: regex tokeniser with character offsets
 │   ├── bio.py           # L3: spans <-> BIO, validation/repair, BIOES, windows
@@ -71,7 +71,7 @@ Run it (Python 3.10+, needs `pytest` and `pandas`):
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                 # 222 tests (7 need torch)
+python -m pytest -q                 # 230 tests (7 need torch)
 python level1_demo.py               # Level 1 samples and hard negatives
 python build_dataset.py             # Level 2: writes data/
 python dataset_stats.py --show 3    # counts, checks, 3 example documents
@@ -83,7 +83,40 @@ python run_neural.py                # Level 6: BiLSTM-CRF, pure + hybrid (~15-30
 python run_neural.py --epochs 2 --variants pure   # quick smoke test first
 ```
 
-## Level 5 results (test set, strict entity-level)
+## Current results: dataset v2 (test set, strict entity-level)
+
+Dataset v2 expanded the templates from 37 to 120 (every label in 18+
+templates, with and without cue words, in varied positions) and made the
+split stratified (every label in at least 3 val, 3 test and 6 train
+templates). **Scores are not comparable with v1**: the test set itself
+changed, and it is now harder and fairer.
+
+| Model | micro F1 | macro F1 | invalid BIO docs |
+|---|---|---|---|
+| Rules (L4) | 0.906 | 0.943 | n/a |
+| Logistic regression (L5) | 0.842 | 0.909 | 25% |
+| **CRF (L5)** | **0.945** | **0.962** | 0% |
+| BiLSTM-CRF (L6) | re-run pending | | |
+
+Per-label test F1:
+
+| | TFN | ABN | ACN | Medicare | BSB | Account | Passport | Licence | Phone | Address | PERSON | Email | DOB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Rules | .99 | 1.00 | .98 | 1.00 | 1.00 | 1.00 | 1.00 | .86 | 1.00 | 1.00 | .74 | 1.00 | .69 |
+| LogReg | .99 | 1.00 | .98 | .93 | .94 | .95 | 1.00 | .95 | 1.00 | .61 | .64 | 1.00 | .83 |
+| CRF | .99 | 1.00 | 1.00 | .93 | .95 | .97 | 1.00 | .95 | 1.00 | .95 | .86 | 1.00 | .92 |
+
+What changed:
+
+- **The CRF now beats the rules overall.** With varied training contexts it
+  learns cues the rules don't have: driver licences go from 0.00 (v1) to
+  0.95, and DOB without a "DOB" cue reaches 0.92 vs the rules' 0.69.
+- **The rules fall on cue-less entities**: dates of birth in bare lists and
+  licences without the word "licence" are invisible to hand-written cue
+  rules. That is an honest weakness that v1's test set happened not to show.
+- **PERSON is still the hardest label** for every model (best 0.86).
+
+## Level 5 results on dataset v1 (37 templates, superseded)
 
 | Model | micro F1 | macro F1 | invalid BIO docs |
 |---|---|---|---|
@@ -123,6 +156,35 @@ What we learned:
 - **Tune on val only**: C for logistic regression, L2 for the CRF
   (warm-started from the previous, more regularised solution).
 
+## Level 6 results on dataset v1 (37 templates, superseded; CPU)
+
+| Model | micro F1 | macro F1 |
+|---|---|---|
+| Rules (L4) | **0.951** | **0.912** |
+| CRF (L5) | 0.902 | 0.824 |
+| Logistic regression (L5) | 0.748 | 0.807 |
+| BiLSTM-CRF hybrid | 0.770 | 0.690 |
+| BiLSTM-CRF pure | 0.626 | 0.547 |
+
+What we learned:
+
+- **The neural models overfit the templates.** Training loss falls to ~0.01
+  while val F1 jumps around between 0.58 and 0.67 from one epoch to the next.
+  With 400k parameters and only ~22 training templates, the BiLSTM memorises
+  sentence structure instead of learning what PII looks like. The CRF, with
+  fewer and hand-chosen features, generalises better on this data.
+- **Shortcut learning: EMAIL scores 0.00.** In training, emails only appear in
+  two templates: last word of the document (`...my email is <EMAIL>`) or after
+  `/`. The network learned "unknown word in that position = email" and never
+  needed the `@`, so it misses every `Email: <EMAIL>` line in val/test.
+- **Domain features still matter**: hybrid beats pure by +0.14 micro F1
+  (checksums take TFN 0.84 -> 0.86, ABN 0.39 -> 0.82, passport 0.43 -> 0.98).
+- **Same data-coverage wall as Level 5**: driver licences stay at 0.00, since
+  no training example shows the word "licence" next to one.
+- Conclusion: the bottleneck is **template diversity**, not the model. More
+  templates per label (Level 2) should come before trusting further model
+  comparisons. This led to dataset v2.
+
 ## Level 6 key ideas
 
 - **Learned features**: a character CNN learns what names, numbers and emails
@@ -139,7 +201,7 @@ What we learned:
 - **Testable without PyTorch**: data preparation lives in `neural_data.py`; the
   PyTorch CRF is checked against brute force in `tests/test_neural.py`.
 
-## Level 4 results (rule baseline, test set, strict)
+## Level 4 results on dataset v1 (37 templates, superseded)
 
 | | P | R | F1 |
 |---|---|---|---|
@@ -186,8 +248,12 @@ Weak spots, which are exactly what the ML levels need to fix:
 
 - **Record spans while building**, never search for them afterwards.
 - **Split by template**, so val/test measure generalisation to unseen wording.
+  The split is **stratified**: every label appears in at least 3 val, 3 test
+  and 6 train templates, so no label's training signal comes from one
+  sentence shape.
 - **Hold out names, suburbs and streets per split**, so val/test PERSON and
-  ADDRESS entities use values never seen in training.
+  ADDRESS entities use values never seen in training. Names that share a word
+  (`Luca` / `De Luca`, `Smith` / `Smith-Jones`) are split as one group.
 - **Cue and no-cue templates**, so the model can't just learn "TFN:".
 - **Distractors and negative documents**: order IDs, invoice numbers, and
   lookalikes that fail *every* checksum (a fake TFN can be a valid ACN).

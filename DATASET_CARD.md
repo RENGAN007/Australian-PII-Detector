@@ -1,4 +1,4 @@
-# Dataset card: AU-PII synthetic v0.1
+# Dataset card: AU-PII synthetic v0.2
 
 ## What it is
 
@@ -25,25 +25,29 @@ JSONL, one document per line:
 
 ## How it was made
 
-1. 37 PII templates and 10 negative templates (`aupii/templates.py`).
+1. 120 PII templates and 18 negative templates (`aupii/templates.py`).
+   Every label appears in 18+ templates, both with and without cue words,
+   and at the start, middle and end of documents and form lines.
 2. Slots are filled by the Level 1 generators. Offsets are recorded while
    the text is built, not searched for afterwards.
 3. Unlabelled distractors sit next to the PII: invoice numbers, order IDs,
    tracking numbers, dates, amounts, and checksum-failing lookalikes.
 4. Noise: document casing (10% lower, 5% upper), extra spaces (10%),
    letter-swap typos in template words (15% of documents).
-5. Templates, not documents, are split 60/20/20 into train/val/test, and
-   every split is guaranteed to contain every label.
+5. Templates, not documents, are split 60/20/20 into train/val/test
+   (82 / 28 / 28 templates with negatives). The split is stratified: every
+   label appears in at least 6 train, 3 val and 3 test templates.
 6. Name and address vocabulary is held out per split (70/15/15):
    - 232 first names and 251 surnames reflecting Australia's population mix,
      including multi-word (`De Silva`, `Van der Merwe`), hyphenated
-     (`Ji-woo`, `Smith-Jones`) and accented (`José`, `Zoë`) names. The
-     *union* of both lists is split, so a name that is both a first name
-     and a surname (Thomas, Mitchell, Cooper) can't leak across splits.
+     (`Ji-woo`, `Smith-Jones`) and accented (`José`, `Zoë`) names. Names
+     that share any word are split as one group, so neither a name that is
+     both a first name and a surname (Thomas, Mitchell) nor a word inside a
+     longer name (`Luca` / `De Luca`) can leak across splits.
    - 168 real suburb/postcode pairs (all 8 states and territories, split
      within each state) and 111 street names.
 
-   Result: 87% of name words and 39% of address words in test never appear
+   Result: 89% of name words and 38% of address words in test never appear
    in training. The remaining address words are shared on purpose: street
    types ("Street", "Rd"), "Unit", and state codes. The split is recorded
    in `manifest.json`.
@@ -67,23 +71,20 @@ Rebuild with `python build_dataset.py` (seed 13 by default).
 
 - **Synthetic-to-real gap**: real documents are longer, messier, and
   contain layouts (tables, PDFs, OCR errors) not covered here.
-- Only 47 templates. Val and test use 9 unseen templates each, so their
-  scores measure generalisation to new sentence structures, but on a
-  small sample of structures.
-- Label imbalance: PERSON and AU_PHONE are common; AU_DRIVER_LICENCE,
-  AU_PASSPORT and AU_ACN are rarer in train.
+- 138 templates in total. Val and test each use 28 unseen templates, so
+  their scores measure generalisation to new sentence structures, but it
+  is still a modest sample of how real documents are written.
+- Label imbalance: PERSON appears in most documents; passports are the
+  rarest label in train (~600 examples vs ~5,400 for PERSON).
 - Names are still drawn from a few hundred hand-picked entries. Real
   documents contain far more names, nicknames, and names in non-Latin
   scripts.
 - Some names double as ordinary words or street names (Grace, Joy,
   Charlotte Street). That ambiguity is realistic, but it means a small
   share of test name words were seen in training in another role.
-- **Narrow training contexts for some labels** (found in Level 5). The
-  template split guarantees every label appears in every split, but not in
-  varied contexts. With seed 13, the only training template containing a
-  driver licence (`rental_03`) has no "licence" cue, and val's only Medicare
-  and DOB template (`list_01`) is a bare list with no cues. Learned models
-  can't pick up cues they never see, so add more templates per label before
-  relying on per-label scores.
+- Fixed in v0.2: in v0.1 (37 templates) some labels had a single narrow
+  training context. The only training licence template never used the word
+  "licence", and training emails only appeared at the end of a document,
+  which led to 0.00 scores for learned models (Levels 5-6).
 - Driver licence and passport formats are approximate.
 - English only. No OCR-style noise on identifiers yet.

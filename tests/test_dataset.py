@@ -8,9 +8,9 @@ from aupii import validators as v
 from aupii.labels import LABELS
 from aupii.synth import SLOT, DISTRACTORS, Renderer, safe_number, template_labels
 from aupii.templates import ALL_TEMPLATES, NEGATIVE_TEMPLATES, PII_TEMPLATES
-from build_dataset import SPLITS, build
+from build_dataset import MIN_TEMPLATES_PER_LABEL, SPLITS, build, split_templates
 
-N_PER_TEMPLATE = 150
+N_PER_TEMPLATE = 60
 
 
 @pytest.fixture(scope="module")
@@ -24,6 +24,49 @@ def dataset():
     data, manifest = build({"train": 1500, "val": 400, "test": 400}, seed=5,
                            negative_ratio=0.15, fractions=(0.6, 0.2, 0.2))
     return data, manifest
+
+
+# --- template coverage (added with the template expansion) ---------------
+
+def test_every_label_has_many_templates():
+    from collections import Counter
+    counts = Counter(lab for t in PII_TEMPLATES for lab in template_labels(t))
+    assert min(counts[lab] for lab in LABELS) >= 18, counts
+
+
+def test_every_label_has_cue_and_no_cue_templates():
+    for lab in LABELS:
+        cues = {t.cue for t in PII_TEMPLATES if lab in template_labels(t)}
+        assert cues == {True, False}, lab
+
+
+@pytest.mark.parametrize("seed", [1, 5, 13, 21])
+def test_stratified_split_meets_minimums(seed):
+    import random
+    from collections import Counter
+    out = split_templates(PII_TEMPLATES, (0.6, 0.2, 0.2), random.Random(seed),
+                          MIN_TEMPLATES_PER_LABEL)
+    assert sorted(t.id for s in SPLITS for t in out[s]) == sorted(t.id for t in PII_TEMPLATES)
+    for split in SPLITS:
+        counts = Counter(lab for t in out[split] for lab in template_labels(t))
+        for lab in LABELS:
+            assert counts[lab] >= MIN_TEMPLATES_PER_LABEL[split], (seed, split, lab)
+
+
+def test_names_sharing_a_word_are_grouped():
+    from build_dataset import name_word_groups
+    groups = name_word_groups({"Luca", "De Luca", "Priya", "Smith", "Smith-Jones", "Jones",
+                               "MacKenzie", "Mackenzie"})
+    assert ("De Luca", "Luca") in groups
+    assert ("Jones", "Smith", "Smith-Jones") in groups
+    assert ("MacKenzie", "Mackenzie") in groups
+    assert ("Priya",) in groups
+
+
+def test_plain_split_without_minimums():
+    import random
+    out = split_templates(NEGATIVE_TEMPLATES, (0.6, 0.2, 0.2), random.Random(0))
+    assert sum(len(v) for v in out.values()) == len(NEGATIVE_TEMPLATES)
 
 
 # --- spans ---------------------------------------------------------------
