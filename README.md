@@ -16,8 +16,8 @@ sensitive-looking and never present it as real.
 | 3 | Text preprocessing and annotation (BIO) | Done |
 | 4 | Rule-based baseline | Done (v2 test micro F1 0.906, macro 0.943) |
 | 5 | Classical ML baseline (CRF) | Done (v2 CRF test micro F1 0.945, macro 0.962) |
-| 6 | Neural NER (BiLSTM-CRF / spaCy) | Done on v1; re-run on v2 pending |
-| 7 | Transformer fine-tuning | |
+| 6 | Neural NER (BiLSTM-CRF / spaCy) | Done (v2 hybrid test micro F1 0.927, macro 0.932) |
+| 7 | Transformer fine-tuning | Code done; results after first GPU run |
 | 8 | Evaluation and benchmarking | |
 | 9 | Hybrid pipeline, demo and write-up | |
 
@@ -39,7 +39,9 @@ au-pii-detector/
 │   ├── crf.py           # L5: linear-chain CRF from scratch (NumPy, scaled forward-backward)
 │   ├── ml.py            # L5: logistic regression tagger, data prep, detect() wrapper
 │   ├── neural_data.py   # L6: vocabularies, encoding, padding (no PyTorch needed)
-│   └── neural.py        # L6: char-CNN + BiLSTM + CRF in PyTorch, NeuralDetector
+│   ├── neural.py        # L6: char-CNN + BiLSTM + CRF in PyTorch, NeuralDetector
+│   ├── transformer_align.py  # L7: word <-> subword label alignment (no torch needed)
+│   └── transformer.py   # L7: fine-tuned BERT-style tagger, TransformerDetector
 ├── tests/
 │   ├── test_validators.py    # L1: hand-checked known examples
 │   ├── test_generators.py    # L1: property tests
@@ -50,7 +52,9 @@ au-pii-detector/
 │   ├── test_crf.py           # L5: CRF vs brute force, gradient check, constraints
 │   ├── test_features.py      # L5: features and the ML glue
 │   ├── test_neural_data.py   # L6: encoding and padding
-│   └── test_neural.py        # L6: PyTorch CRF vs brute force, model checks (needs torch)
+│   ├── test_neural.py        # L6: PyTorch CRF vs brute force, model checks (needs torch)
+│   ├── test_transformer_align.py  # L7: subword alignment
+│   └── test_transformer.py   # L7: tiny offline BERT: training, decoding, saving
 ├── data/                # L2 output: train/val/test.jsonl + manifest.json
 │   └── processed/       # L3 output: tokenised JSONL, CoNLL, labels.json
 ├── results/             # L4+: thresholds and scores per model and split
@@ -61,6 +65,8 @@ au-pii-detector/
 ├── run_rules.py         # L4: tune on val, score on test, error analysis
 ├── run_ml.py            # L5: train logreg + CRF, tune on val, score test
 ├── run_neural.py        # L6: train BiLSTM-CRF (pure + hybrid), early-stop on val
+├── run_transformer.py   # L7: fine-tune BERT-style model, multi-seed, early-stop on val
+├── check_gpu.py         # is PyTorch really using the GPU?
 ├── requirements.txt
 ├── level1_demo.py
 ├── DATASET_CARD.md
@@ -71,7 +77,7 @@ Run it (Python 3.10+, needs `pytest` and `pandas`):
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                 # 230 tests (7 need torch)
+python -m pytest -q                 # 244 tests (14 need torch + transformers)
 python level1_demo.py               # Level 1 samples and hard negatives
 python build_dataset.py             # Level 2: writes data/
 python dataset_stats.py --show 3    # counts, checks, 3 example documents
@@ -81,6 +87,9 @@ python run_rules.py --explain val-000123   # why each candidate was kept/dropped
 python run_ml.py                    # Level 5: logreg + CRF (~4 min, needs scikit-learn, scipy)
 python run_neural.py                # Level 6: BiLSTM-CRF, pure + hybrid (~15-30 min on CPU)
 python run_neural.py --epochs 2 --variants pure   # quick smoke test first
+python check_gpu.py --seconds 20    # Level 7: confirm the GPU is used
+python run_transformer.py --smoke   # Level 7: 1-2 min sanity run
+python run_transformer.py --seeds 13 21 42   # Level 7: BERT-base, 3 seeds
 ```
 
 ## Current results: dataset v2 (test set, strict entity-level)
@@ -96,7 +105,8 @@ changed, and it is now harder and fairer.
 | Rules (L4) | 0.906 | 0.943 | n/a |
 | Logistic regression (L5) | 0.842 | 0.909 | 25% |
 | **CRF (L5)** | **0.945** | **0.962** | 0% |
-| BiLSTM-CRF (L6) | re-run pending | | |
+| BiLSTM-CRF pure (L6) | 0.870 | 0.869 | 0% |
+| BiLSTM-CRF hybrid (L6) | 0.927 | 0.932 | 0% |
 
 Per-label test F1:
 
@@ -114,7 +124,16 @@ What changed:
 - **The rules fall on cue-less entities**: dates of birth in bare lists and
   licences without the word "licence" are invisible to hand-written cue
   rules. That is an honest weakness that v1's test set happened not to show.
-- **PERSON is still the hardest label** for every model (best 0.86).
+- **The neural models gained the most from better data.** On v1 they
+  overfitted the 22 training templates; on v2 the BiLSTM-CRF hybrid goes from
+  0.770 to 0.927 micro F1 and the pure model from 0.626 to 0.870. Same code,
+  better data.
+- **Domain features still pay off**: hybrid beats pure by +0.057 micro F1.
+- **The CRF is still the best model** (0.945). With ~6,000 short synthetic
+  documents, 59 hand-designed features plus a linear model generalise a
+  little better than a 460k-parameter network that must learn its own.
+- **PERSON is still the hardest label** for the rules, logistic regression
+  and CRF (best 0.86).
 
 ## Level 5 results on dataset v1 (37 templates, superseded)
 
@@ -200,6 +219,29 @@ What we learned:
   are restored before the single test evaluation.
 - **Testable without PyTorch**: data preparation lives in `neural_data.py`; the
   PyTorch CRF is checked against brute force in `tests/test_neural.py`.
+
+## Level 7 key ideas
+
+- **Transfer learning**: start from a pretrained encoder (default
+  `bert-base-cased`; cased, because capitals matter for names) and fine-tune
+  it with a new 27-way tagging head.
+- **Subword alignment**: our Level 3 words are fed with
+  `is_split_into_words=True`; `word_ids()` maps subwords back to words. Only a
+  word's first subword is graded; the rest get `-100` and are ignored by the
+  loss. Predictions are read the same way, repaired to valid BIO, and turned
+  into spans, so `evaluate.py` scores the transformer exactly like every other
+  model.
+- **Recipe**: AdamW (lr 3e-5, weight decay 0.01 except biases/LayerNorm),
+  linear warm-up over 10% of steps then linear decay, gradient clipping,
+  fp16 mixed precision on GPU, early stopping on val entity F1.
+- **Seeds**: fine-tuning is noisy, so `--seeds 13 21 42` reports test
+  mean +/- std; the best-*val* seed is kept as the model.
+- **Tested offline**: `tests/test_transformer.py` builds a tiny BERT and
+  WordPiece vocabulary from our own data, so the whole pipeline is tested
+  without downloading anything. As a sanity check, a tiny random BERT
+  trained this way scores 0.86 F1 on training documents but only 0.22 on
+  val: without pretraining it just memorises, which is the gap pretrained
+  weights should close.
 
 ## Level 4 results on dataset v1 (37 templates, superseded)
 
